@@ -48,12 +48,12 @@ Here's how it works in practice:
 graph LR
     Client[Kafka Client<br/>IP: 203.0.113.42]
     LB[Load Balancer<br/>HAProxy/Envoy<br/>IP: 10.0.1.10]
-    Proxy[Kroxylicious<br/>Proxy]
+    Proxy[Kroxylicious<br/>Sees: 203.0.113.42]
     Kafka[Kafka Cluster]
     
     Client -->|TCP Connection| LB
     LB -->|PROXY v2 Header<br/>+ Kafka Protocol<br/>Source: 203.0.113.42| Proxy
-    Proxy -->|Kafka Protocol<br/>Sees: 203.0.113.42| Kafka
+    Proxy -->|Kafka Protocol| Kafka
     
     style LB fill:#e1f5ff
     style Proxy fill:#fff4e1
@@ -68,13 +68,13 @@ graph LR
     Client[Kafka Client<br/>IP: 203.0.113.42]
     NLB[AWS NLB<br/>IP: 10.0.1.10]
     K8s[Kubernetes Service]
-    Proxy[Kroxylicious Pod]
+    Proxy[Kroxylicious Pod<br/>Sees: 203.0.113.42]
     Kafka[Kafka Cluster]
     
     Client -->|TCP Connection| NLB
     NLB -->|PROXY v2 Header<br/>+ Kafka Protocol<br/>Source: 203.0.113.42| K8s
     K8s --> Proxy
-    Proxy -->|Kafka Protocol<br/>Sees: 203.0.113.42| Kafka
+    Proxy -->|Kafka Protocol| Kafka
     
     style NLB fill:#ff9900
     style K8s fill:#326ce5
