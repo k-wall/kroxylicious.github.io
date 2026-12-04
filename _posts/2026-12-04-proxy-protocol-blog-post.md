@@ -36,7 +36,7 @@ This creates several problems:
 
 The [PROXY protocol](https://www.haproxy.org/download/1.8/doc/proxy-protocol.txt) is an industry-standard solution that preserves client connection information through load balancers.
 The load balancer prepends a small header to the connection containing the original client's IP address, port, and protocol details.
-The backend service (Kroxylicious, in our case) reads this header and uses the real client information.
+The backend service (Kroxylicious, in our case) reads this header and makes the real client information available to filters through the `FilterContext` API, which exposes both `peerAddress()` (the load balancer) and `clientAddress()` (the real client).
 
 Kroxylicious 0.27.0 introduces comprehensive PROXY protocol support across three key integration points.
 
@@ -48,7 +48,7 @@ Here's how it works in practice:
 graph LR
     Client[Kafka Client<br/>IP: 203.0.113.42]
     LB[Load Balancer<br/>HAProxy/Envoy<br/>IP: 10.0.1.10]
-    Proxy[Kroxylicious<br/>Sees: 203.0.113.42]
+    Proxy[Kroxylicious<br/>FilterContext exposes:<br/>peerAddress: 10.0.1.10<br/>clientAddress: 203.0.113.42]
     Kafka[Kafka Cluster]
     
     Client -->|TCP Connection| LB
@@ -68,7 +68,7 @@ graph LR
     Client[Kafka Client<br/>IP: 203.0.113.42]
     NLB[AWS NLB<br/>IP: 10.0.1.10]
     K8s[Kubernetes Service]
-    Proxy[Kroxylicious Pod<br/>Sees: 203.0.113.42]
+    Proxy[Kroxylicious Pod<br/>FilterContext exposes:<br/>peerAddress: 10.0.1.10<br/>clientAddress: 203.0.113.42]
     Kafka[Kafka Cluster]
     
     Client -->|TCP Connection| NLB
