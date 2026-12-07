@@ -164,18 +164,151 @@ Where that guarantee doesn't hold, use `peerAddress()`, the actual remote addres
 ## See It In Action
 
 Want to try PROXY protocol support yourself?
-We've prepared a complete demonstration showing Kroxylicious working with various load balancers.
+Here's a complete, hands-on walkthrough on Kubernetes running on AWS (e.g. Amazon EKS or OpenShift ROSA) that takes you from nothing to watching a real client IP arrive through an AWS Network Load Balancer.
 
 **[Video Walkthrough]** _(Coming soon)_
 
-**[Step-by-Step Instructions]** _(Coming soon)_
+### Prerequisites
 
-The demo covers:
+This demo builds on the operator's own `downstream-tls-loadbalancer` example, which already sets up a Kroxylicious proxy fronting a Strimzi Kafka cluster behind a TLS-terminating `LoadBalancer` Service.
+Download and unpack the examples bundle from the [v0.27.0 release](https://github.com/kroxylicious/kroxylicious/releases/tag/v0.27.0):
 
-- Setting up a load balancer with PROXY protocol enabled
-- Configuring Kroxylicious to accept PROXY protocol connections
-- Verifying client IP preservation in logs and filters
-- Deploying on Kubernetes with the operator
+```shell
+curl -LO https://github.com/kroxylicious/kroxylicious/releases/download/v0.27.0/kroxylicious-operator-0.27.0-examples.zip
+unzip kroxylicious-operator-0.27.0-examples.zip
+cd examples/downstream-tls-loadbalancer
+```
+
+You'll also need everything that example's own README asks for—`kubectl`, `yq`, the Apache Kafka CLI tools, cert-manager, Strimzi, and the Kroxylicious Operator—plus one thing specific to this demo: **an AWS cluster (e.g. EKS) with the AWS Load Balancer Controller installed.** PROXY protocol headers are injected by the NLB itself, so a local cluster with `minikube tunnel` won't show the effect—you need a real NLB in front of the proxy.
+
+### 1. Stand up the baseline
+
+Follow the example's own README from [Applying the Example](https://github.com/kroxylicious/kroxylicious/blob/main/kroxylicious-kubernetes/kroxylicious-operator/packaging/examples/downstream-tls-loadbalancer/README.md#applying-the-example) through [Testing the Setup](https://github.com/kroxylicious/kroxylicious/blob/main/kroxylicious-kubernetes/kroxylicious-operator/packaging/examples/downstream-tls-loadbalancer/README.md#testing-the-setup): apply the manifests, wait for the Kafka cluster and proxy to become ready, resolve the NLB's hostname to an IP, and patch the `Certificate` and `KafkaProxyIngress` with nip.io addresses derived from it. At the end of this you should be able to produce and consume through `BOOTSTRAP="my-cluster.${IP}.nip.io:9083"` exactly as that README describes—but with no PROXY protocol involved yet, and no visibility into what address the proxy sees.
+
+### 2. Add a filter to see the client address
+
+The [protocol logger filter](https://github.com/kroxylicious/kroxylicious/tree/main/kroxylicious-filters/kroxylicious-protocol-logger) logs the `clientAddress` and `peerAddress` on every request—exactly what we need to prove PROXY protocol is working. Create it:
+
+```shell
+cat <<'EOF' | kubectl apply -f -
+apiVersion: kroxylicious.io/v1alpha1
+kind: KafkaProtocolFilter
+metadata:
+  name: protocol-logger
+  namespace: my-proxy
+spec:
+  type: ProtocolLogger
+  config:
+    apiKeyNames: [PRODUCE]   # keep the demo output to one line per message
+EOF
+```
+
+Then attach it to the virtual cluster:
+
+```shell
+kubectl patch virtualkafkacluster/my-cluster -n my-proxy --type merge -p '
+{
+  "spec": {
+    "filterRefs": [
+      { "name": "protocol-logger" }
+    ]
+  }
+}'
+```
+
+### 3. Require PROXY protocol on the ingress
+
+Patch the `KafkaProxyIngress` to require a PROXY protocol header on every connection, and to tell the AWS Load Balancer Controller to provision an internet-facing NLB that sends one:
+
+```shell
+kubectl patch kafkaproxyingress/load-balancer -n my-proxy --type merge -p '
+{
+  "spec": {
+    "loadBalancer": {
+      "proxyProtocol": {
+        "mode": "REQUIRED"
+      }
+    },
+    "infrastructure": {
+      "annotations": {
+        "service.beta.kubernetes.io/aws-load-balancer-proxy-protocol": "*",
+        "service.beta.kubernetes.io/aws-load-balancer-type": "external",
+        "service.beta.kubernetes.io/aws-load-balancer-scheme": "internet-facing"
+      }
+    }
+  }
+}'
+```
+
+The last two annotations hint to the controller that this should be a publicly accessible NLB rather than an internal one—useful for following along from outside the VPC, though not required if you're happy resolving an internal NLB from inside your cluster's network.
+
+### 4. Turn on JSON logging
+
+The protocol logger filter is silent by default—its DEBUG-level output only appears once the logging backend is told to emit DEBUG too. Patch the proxy Deployment to switch on JSON-formatted, DEBUG-level logs so the filter's output appears and is easy to parse:
+
+```shell
+kubectl patch deployment/simple -n my-proxy -p '
+{
+  "spec": {
+    "template": {
+      "spec": {
+        "containers": [
+          {
+            "name": "proxy",
+            "env": [
+              { "name": "KROXYLICIOUS_LOG_FORMAT", "value": "json" },
+              { "name": "KROXYLICIOUS_APP_LOG_LEVEL", "value": "DEBUG" }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}'
+```
+
+Each of these changes causes the operator to recompute the proxy's Deployment and roll it out. Wait for it to settle:
+
+```shell
+kubectl rollout status deployment/simple -n my-proxy
+```
+
+### 5. Produce a message and watch the client address come through
+
+Reuse the `BOOTSTRAP` and `CA` variables from step 1 to produce a message, exactly as before:
+
+```shell
+echo "Hello from Kroxylicious!" | kafka-console-producer.sh \
+  --bootstrap-server ${BOOTSTRAP} \
+  --topic my-topic \
+  --command-property ssl.truststore.type=PEM \
+  --command-property security.protocol=SSL \
+  --command-property ssl.truststore.certificates="${CA}"
+```
+
+Now tail the proxy's logs and pull out the header of the request the filter just logged:
+
+```shell
+kubectl logs -n my-proxy deploy/simple \
+  | grep ProtocolLoggerFilter \
+  | jq -c 'select(.mdc.direction == "request") | (.message | fromjson).header | {clientAddress, peerAddress}'
+```
+
+You should see something like:
+
+```json
+{"clientAddress":"203.0.113.42:51824","peerAddress":"10.0.1.10:9083"}
+```
+
+`peerAddress` is the NLB's own address—the last hop before the proxy. `clientAddress` is the real client IP, recovered from the PROXY v2 header the NLB injected. That's the whole feature, proven end to end.
+
+### Cleanup
+
+```shell
+kubectl delete -f .
+```
+
+This removes everything applied in step 1; the filter, the ingress patch, and the Deployment patch all modified or extended those same resources, so nothing is left behind.
 
 ## Contributors
 
