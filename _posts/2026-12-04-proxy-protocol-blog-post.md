@@ -147,7 +147,7 @@ public CompletionStage<RequestFilterResult> onRequest(
     SocketAddress clientAddress = context.clientAddress();
     
     // Access PROXY protocol details if available
-    Optional<ProxyProtocolInfo> proxyInfo = context.proxyProtocolInfo();
+    Optional<ClientProxyProtocolContext> proxyContext = context.clientProxyProtocolContext();
     
     // Implement IP-based logic using real client identity
     return applySecurityPolicy(clientAddress);
@@ -155,6 +155,11 @@ public CompletionStage<RequestFilterResult> onRequest(
 ```
 
 This API enables powerful use cases like IP allowlisting, geographic routing, and client-specific transformations—all based on the true client identity.
+
+One important caveat: `clientAddress()` is **not authenticated** by Kroxylicious.
+It's derived from the PROXY protocol header sent by whatever connected to the listener, so a client that can reach the listener directly could forge it with a syntactically valid header of its own.
+Treat it as untrusted for authorization or audit decisions unless your deployment guarantees that only a trusted PROXY protocol sender (your load balancer) can reach the listener—something Kroxylicious itself cannot verify.
+Where that guarantee doesn't hold, use `peerAddress()`, the actual remote address of the connection, which can't be forged this way.
 
 ## See It In Action
 
